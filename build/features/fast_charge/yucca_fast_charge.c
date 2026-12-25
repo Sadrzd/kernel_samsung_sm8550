@@ -38,6 +38,7 @@
 #include <linux/device.h>
 #include <linux/fs.h>
 #include <linux/init.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/kprobes.h>
 #include <linux/module.h>
@@ -123,10 +124,9 @@
 #define YUCCA_FC_IC_HYST         50   /* 5.0 C IC recovery hysteresis (recovers at 54.0 C) */
 #define YUCCA_FC_IC_CLAMP_HI     500  /* 50.0 C: full IC relief below 50.0 C */
 #define YUCCA_FC_IC_TAPER_HI     580  /* 58.0 C: expose 100% real IC temp before hardware THEM_REG */
-#define YUCCA_FC_IC_GOV_START    480  /* 48.0 C: start smooth DC current taper */
-#define YUCCA_FC_IC_GOV_END      560  /* 56.0 C: stop lifting above stock DC step */
-#define YUCCA_FC_IC_GOV_MIN_PCT  70   /* 70% floor at 56.0 C (~51% less I^2R die heat) */
-#define YUCCA_FC_IC_GOV_STEP_MA  200  /* Quantize to 200mA steps to avoid new_iin thrashing */
+#define YUCCA_FC_IC_GOV_EMERG_C  575  /* 57.5 C: bypass dwell hold for emergency step-down */
+#define YUCCA_FC_IC_GOV_HOLD_MS  30000 /* 30s min dwell per tier to stop pca9481 new_iin thrashing */
+#define YUCCA_FC_IC_GOV_STEP_MA  200  /* Quantize tier current to 200mA */
 #define YUCCA_FC_USB_HARD_LIMIT  470  /* 47.0 C USB port limit (unspoofed) */
 #define YUCCA_FC_USB_HYST        30   /* 3.0 C USB recovery hysteresis */
 #define YUCCA_FC_WPC_HARD_BONUS  40   /* +4.0 C WPC coil margin above hard_limit */
@@ -1168,18 +1168,25 @@ static int yucca_fc_lift_dc_step_ma_v3(int value_ma, int mode, bool tripped,
 	return (target > value_ma) ? target : value_ma;
 }
 
-static int yucca_fc_apply_ic_governor_ma(int target_ma, int stock_ma, int real_ic)
+/*
+ * 4-tier Schmitt-trigger IC thermal governor (hysteresis + 30s dwell hold).
+ * Prevents pca9481 ADJUST_CC_MODE 3s oscillation caused by 0.1 C ADC jitter
+ * across fine 200mA steps and removes the 56.0 C cliff to stock_ma.
+ */
+static const int yucca_fc_ic_gov_pct[4]    = { 100,  88,  78,  68 };
+static const int yucca_fc_ic_gov_down_c[3] = { 510, 540, 565 };
+static const int yucca_fc_ic_gov_up_c[3]   = { 475, 510, 535 };
+
+static int yucca_fc_apply_ic_governor_tier_ma(int target_ma, int stock_ma, int tier)
 {
-	int pct, capped;
+	int capped;
 
-	if (real_ic <= YUCCA_FC_IC_GOV_START || target_ma <= stock_ma)
+	if (tier <= 0 || target_ma <= stock_ma)
 		return target_ma;
-	if (real_ic >= YUCCA_FC_IC_GOV_END)
-		return stock_ma;
+	if (tier > 3)
+		tier = 3;
 
-	pct = 100 - ((100 - YUCCA_FC_IC_GOV_MIN_PCT) * (real_ic - YUCCA_FC_IC_GOV_START)) /
-		    (YUCCA_FC_IC_GOV_END - YUCCA_FC_IC_GOV_START);
-	capped = (target_ma * pct) / 100;
+	capped = (target_ma * yucca_fc_ic_gov_pct[tier]) / 100;
 	capped = (capped / YUCCA_FC_IC_GOV_STEP_MA) * YUCCA_FC_IC_GOV_STEP_MA;
 	return (capped > stock_ma) ? capped : stock_ma;
 }
@@ -1407,7 +1414,54 @@ static atomic_t yucca_fc_dc_active = ATOMIC_INIT(0);
 static atomic_t yucca_fc_dc_lifted = ATOMIC_INIT(0);
 static atomic_t yucca_fc_dc_fv_lifted = ATOMIC_INIT(0);
 static atomic_t yucca_fc_wpc_lifted = ATOMIC_INIT(0);
+static atomic_t yucca_fc_ic_gov_tier = ATOMIC_INIT(0);
+static atomic_t yucca_fc_ic_gov_has_ts = ATOMIC_INIT(0);
+static atomic_long_t yucca_fc_ic_gov_jiffies = ATOMIC_LONG_INIT(0);
 static char yucca_fc_em_did[64];
+
+static void yucca_fc_ic_gov_reset(void)
+{
+	atomic_set(&yucca_fc_ic_gov_tier, 0);
+	atomic_set(&yucca_fc_ic_gov_has_ts, 0);
+	atomic_long_set(&yucca_fc_ic_gov_jiffies, 0);
+}
+
+static int yucca_fc_ic_gov_update(int real_ic)
+{
+	int tier = atomic_read(&yucca_fc_ic_gov_tier);
+	int next;
+	unsigned long now;
+	bool emergency;
+
+	if (tier < 0)
+		tier = 0;
+	else if (tier > 3)
+		tier = 3;
+
+	next = tier;
+	while (next < 3 && real_ic >= yucca_fc_ic_gov_down_c[next])
+		next++;
+	if (next == tier) {
+		while (next > 0 && real_ic <= yucca_fc_ic_gov_up_c[next - 1])
+			next--;
+	}
+	if (next == tier)
+		return tier;
+
+	now = jiffies;
+	emergency = (next > tier && real_ic >= YUCCA_FC_IC_GOV_EMERG_C);
+	if (!emergency && atomic_read(&yucca_fc_ic_gov_has_ts)) {
+		unsigned long prev = (unsigned long)atomic_long_read(&yucca_fc_ic_gov_jiffies);
+
+		if (time_before(now, prev + msecs_to_jiffies(YUCCA_FC_IC_GOV_HOLD_MS)))
+			return tier;
+	}
+
+	atomic_set(&yucca_fc_ic_gov_tier, next);
+	atomic_long_set(&yucca_fc_ic_gov_jiffies, (long)now);
+	atomic_set(&yucca_fc_ic_gov_has_ts, 1);
+	return next;
+}
 
 static bool yucca_fc_trip_update(unsigned int bit, int temp, int limit, int hyst)
 {
@@ -1893,6 +1947,7 @@ static int yucca_fc_vote_pre_handler(struct kprobe *p, struct pt_regs *regs)
 		if (en == 0) {
 			atomic_set(&yucca_fc_charging, 0);
 			atomic_set(&yucca_fc_dc_active, 0);
+			yucca_fc_ic_gov_reset();
 		} else if (val == 0) {
 			atomic_set(&yucca_fc_charging, 1);
 		}
@@ -1903,6 +1958,7 @@ static int yucca_fc_vote_pre_handler(struct kprobe *p, struct pt_regs *regs)
 	if (strcmp(vname, "DCFV") == 0 && strcmp(ename, "VOTER_DC_STEP_CHARGE") == 0) {
 		if (en == 0) {
 			atomic_set(&yucca_fc_dc_active, 0);
+			yucca_fc_ic_gov_reset();
 			return 0;
 		}
 		atomic_set(&yucca_fc_charging, 1);
@@ -1926,6 +1982,7 @@ static int yucca_fc_vote_pre_handler(struct kprobe *p, struct pt_regs *regs)
 		if (en == 0) {
 			atomic_set(&yucca_fc_charging, 0);
 			atomic_set(&yucca_fc_dc_active, 0);
+			yucca_fc_ic_gov_reset();
 			return 0;
 		}
 		if (val > 0)
@@ -1945,10 +2002,11 @@ static int yucca_fc_vote_pre_handler(struct kprobe *p, struct pt_regs *regs)
 			int real_chg = atomic_read(&yucca_fc_last_real_chg);
 			int real_dchg = atomic_read(&yucca_fc_last_real_dchg);
 			int real_ic = (real_dchg > real_chg) ? real_dchg : real_chg;
+			int gov_tier = yucca_fc_ic_gov_update(real_ic);
 
 			if (peak != atomic_read(&yucca_fc_dc_peak_ma))
 				atomic_set(&yucca_fc_dc_peak_ma, peak);
-			lifted = yucca_fc_apply_ic_governor_ma(lifted, val, real_ic);
+			lifted = yucca_fc_apply_ic_governor_tier_ma(lifted, val, gov_tier);
 			if (lifted > val) {
 				regs->regs[3] = (u64)(s64)lifted;
 				atomic_inc(&yucca_fc_dc_lifted);
@@ -2256,6 +2314,7 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 		atomic_set(&yucca_fc_trip_mask, 0);
 		atomic_set(&yucca_fc_charging, 0);
 		atomic_set(&yucca_fc_dc_active, 0);
+		yucca_fc_ic_gov_reset();
 		yucca_fc_qi2_mpp_set(false);
 #ifdef CONFIG_KRETPROBES
 		cancel_work_sync(&yucca_fc_attach_work);
@@ -2325,6 +2384,7 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 	yucca_fc_apply_cfg(&cfg);
 
 	yucca_fc_seed_charging_state();
+	yucca_fc_ic_gov_reset();
 	atomic_set(&yucca_fc_enabled, 1);
 	yucca_fc_qi2_mpp_set(cfg.wpc_step != 0);
 #ifdef CONFIG_KRETPROBES
@@ -2332,7 +2392,7 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 	yucca_fc_attach_locked();
 	mutex_unlock(&yucca_fc_lock);
 #endif
-	pr_info("yucca_fast_charge: enabled=1 v3.1 (abi=%d mode=%d hard_limit=%d siop_lock=%d dc_step=%d wpc_step=%d charging=%d)\n",
+	pr_info("yucca_fast_charge: enabled=1 v3.2-hyst (abi=%d mode=%d hard_limit=%d siop_lock=%d dc_step=%d wpc_step=%d charging=%d)\n",
 		YUCCA_FC_VERSION, cfg.mode, cfg.hard_limit, cfg.siop_lock, cfg.dc_step, cfg.wpc_step,
 		atomic_read(&yucca_fc_charging));
 
@@ -2372,7 +2432,7 @@ static int __init yucca_fast_charge_init(void)
 #ifdef CONFIG_KRETPROBES
 	register_module_notifier(&yucca_fc_nb);
 #endif
-	pr_info("yucca_fast_charge: initialized v3.1 (abi=%d default=0, unloaded; IC-gov+charging-gate+DCFV+VOTER_CABLE+SIOP+WPC+DT)\n",
+	pr_info("yucca_fast_charge: initialized v3.2-hyst (abi=%d default=0, unloaded; IC-hyst-gov+charging-gate+DCFV+VOTER_CABLE+SIOP+WPC+DT)\n",
 		YUCCA_FC_VERSION);
 	return 0;
 }
