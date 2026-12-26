@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * yucca_fast_charge.c - Universal Samsung S23/S24/S25 fast-charge thermal driver (v3.3).
+ * yucca_fast_charge.c - Universal Samsung S23/S24/S25 fast-charge thermal driver (v3.3.1).
  *
  * Full parity with RAM-patch charging unlockers without modifying vendor_dlkm.img:
  *   1. Per-channel kretprobe (entry+ret) on sec_bat_get_temperature():
@@ -19,8 +19,10 @@
  *      - Locks in-memory dc_step_chg_{val_iout,val_vfloat,cond_vol,cond_soc} in Full mode
  *        (matching fk-samsung dc_step_unlock) so sec_battery stays in Step-0 cleanly
  *        without 45%/59%/80% step-transition dips, with full restore on disable/trip.
- *      - Single wide-hysteresis IC safety cushion at 57.0 C (82%, recovers 52.5 C, 60s dwell)
- *        to protect PMIC/SoC without premature 51/54 C stair-stepping.
+ *      - Single wide-hysteresis IC safety cushion at 57.0 C (82%, recovers 50.0 C, 60s dwell)
+ *        to protect PMIC/SoC without premature 51/54 C stair-stepping. Release is gated on
+ *        live battery current/voltage: never released while the cap is not actually limiting
+ *        or near CV, because raising FCC forces pca9481 back through ADJUST_CC (~4.2A dip).
  *      - Wired DCFV / FCC _sec_vote fallback, VOTER_SIOP bypass, WPC unlock.
  *   4. power_supply notifier for instant unplug detection (clears charging gate immediately).
  *   5. Optional guarded S25 (6.6+) STWLC89 Qi2 MPP live unlock when enabled.
@@ -129,11 +131,14 @@
 #define YUCCA_FC_IC_CLAMP_HI     560  /* 56.0 C: flat Full IC relief below 56.0 C (matches fk-samsung) */
 #define YUCCA_FC_IC_TAPER_HI     590  /* 59.0 C: expose 100% real IC temp at hard limit */
 #define YUCCA_FC_IC_GOV_DOWN_C   570  /* 57.0 C: engage single protective IC current cushion */
-#define YUCCA_FC_IC_GOV_UP_C     525  /* 52.5 C: 4.5 C hysteresis recovery to prevent bouncing */
+#define YUCCA_FC_IC_GOV_UP_C     500  /* 50.0 C: 7.0 C hysteresis, avoids 60s re-engage loops */
 #define YUCCA_FC_IC_GOV_EMERG_C  580  /* 58.0 C: bypass dwell hold for emergency step-down */
 #define YUCCA_FC_IC_GOV_CAP_PCT  82   /* 82% current (~33% less I^2R IC heat) */
 #define YUCCA_FC_IC_GOV_HOLD_MS  60000 /* 60s min dwell to keep charging curve flat & oscillation-free */
 #define YUCCA_FC_IC_GOV_STEP_MA  200  /* Quantize cushion current to 200mA */
+#define YUCCA_FC_IC_GOV_REL_PCT  95   /* Release only when ibat >= 95% of the cushion cap */
+#define YUCCA_FC_IC_GOV_CV_MV    20   /* Never release within 20mV of DC float voltage (CV) */
+#define YUCCA_FC_IBAT_FRESH_MS   60000 /* Cached ibat/vbat older than this blocks release */
 #define YUCCA_FC_USB_HARD_LIMIT  470  /* 47.0 C USB port limit (unspoofed) */
 #define YUCCA_FC_USB_HYST        30   /* 3.0 C USB recovery hysteresis */
 #define YUCCA_FC_WPC_HARD_BONUS  40   /* +4.0 C WPC coil margin above hard_limit */
@@ -1176,7 +1181,7 @@ static int yucca_fc_lift_dc_step_ma_v3(int value_ma, int mode, bool tripped,
 }
 
 /*
- * Single wide-hysteresis IC thermal safety cushion (57.0 C down / 52.5 C up, 60s dwell).
+ * Single wide-hysteresis IC thermal safety cushion (57.0 C down / 50.0 C up, 60s dwell).
  * Keeps normal 45W charging completely flat and smooth like fk-samsung while still
  * trimming IC I^2R heat (~33% reduction) before the 59.0 C hard thermal cutoff.
  */
@@ -1428,6 +1433,12 @@ static atomic_t yucca_fc_ic_gov_tier = ATOMIC_INIT(0);
 static atomic_t yucca_fc_ic_gov_has_ts = ATOMIC_INIT(0);
 static atomic_long_t yucca_fc_ic_gov_jiffies = ATOMIC_LONG_INIT(0);
 static atomic_t yucca_fc_dc_ram_patched = ATOMIC_INIT(0);
+static atomic_t yucca_fc_ibat_ma = ATOMIC_INIT(0);
+static atomic_t yucca_fc_vbat_mv = ATOMIC_INIT(0);
+static atomic_t yucca_fc_ibat_valid = ATOMIC_INIT(0);
+static atomic_long_t yucca_fc_ibat_jiffies = ATOMIC_LONG_INIT(0);
+static atomic_t yucca_fc_ic_gov_cap_ma = ATOMIC_INIT(0);
+static atomic_t yucca_fc_ic_gov_rel_blocked = ATOMIC_INIT(0);
 static char yucca_fc_em_did[64];
 
 static void yucca_fc_ic_gov_reset(void)
@@ -1435,6 +1446,31 @@ static void yucca_fc_ic_gov_reset(void)
 	atomic_set(&yucca_fc_ic_gov_tier, 0);
 	atomic_set(&yucca_fc_ic_gov_has_ts, 0);
 	atomic_long_set(&yucca_fc_ic_gov_jiffies, 0);
+	atomic_set(&yucca_fc_ic_gov_cap_ma, 0);
+}
+
+/*
+ * Decide whether the IC cushion may be released. Runs in kprobe context, so it
+ * only reads atomics cached by the power_supply workqueue and never sleeps.
+ * Raising FCC while pca9481 is in CC/CV makes it restart ADJUST_CC (current first
+ * drops to ~4.2A for 3-7s), so only release when doing so can actually add current.
+ */
+static bool yucca_fc_ic_gov_release_ok(void)
+{
+	int cap = atomic_read(&yucca_fc_ic_gov_cap_ma);
+	int fv = atomic_read(&yucca_fc_dt_dc_fv_mv);
+	unsigned long ts;
+
+	if (cap <= 0)
+		return true;
+	if (!atomic_read(&yucca_fc_ibat_valid))
+		return false;
+	ts = (unsigned long)atomic_long_read(&yucca_fc_ibat_jiffies);
+	if (time_after(jiffies, ts + msecs_to_jiffies(YUCCA_FC_IBAT_FRESH_MS)))
+		return false;
+	if (fv > 0 && atomic_read(&yucca_fc_vbat_mv) >= fv - YUCCA_FC_IC_GOV_CV_MV)
+		return false;
+	return atomic_read(&yucca_fc_ibat_ma) * 100 >= cap * YUCCA_FC_IC_GOV_REL_PCT;
 }
 
 static int yucca_fc_ic_gov_update(int real_ic)
@@ -1459,6 +1495,10 @@ static int yucca_fc_ic_gov_update(int real_ic)
 
 		if (time_before(now, prev + msecs_to_jiffies(YUCCA_FC_IC_GOV_HOLD_MS)))
 			return tier;
+	}
+	if (next < tier && !yucca_fc_ic_gov_release_ok()) {
+		atomic_inc(&yucca_fc_ic_gov_rel_blocked);
+		return tier;
 	}
 
 	atomic_set(&yucca_fc_ic_gov_tier, next);
@@ -1494,7 +1534,27 @@ static void yucca_fc_seed_charging_state(void)
 		bool chg = (val.intval == POWER_SUPPLY_STATUS_CHARGING);
 
 		atomic_set(&yucca_fc_charging, chg ? 1 : 0);
-		if (!chg) {
+		if (chg) {
+			union power_supply_propval iv = {0};
+			union power_supply_propval vv = {0};
+
+			if (power_supply_get_property(psy, POWER_SUPPLY_PROP_CURRENT_NOW, &iv) == 0 &&
+			    power_supply_get_property(psy, POWER_SUPPLY_PROP_VOLTAGE_NOW, &vv) == 0) {
+				int ima = iv.intval;
+				int vmv = vv.intval;
+
+				/* sec_battery: current_now in mA, voltage_now in uV; accept uA too. */
+				if (ima > 20000 || ima < -20000)
+					ima /= 1000;
+				if (vmv > 100000)
+					vmv /= 1000;
+				atomic_set(&yucca_fc_ibat_ma, ima);
+				atomic_set(&yucca_fc_vbat_mv, vmv);
+				atomic_long_set(&yucca_fc_ibat_jiffies, (long)jiffies);
+				atomic_set(&yucca_fc_ibat_valid, 1);
+			}
+		} else {
+			atomic_set(&yucca_fc_ibat_valid, 0);
 			atomic_set(&yucca_fc_dc_active, 0);
 			yucca_fc_ic_gov_reset();
 		}
@@ -1533,7 +1593,10 @@ static struct notifier_block yucca_fc_psy_nb = {
 
 /*
  * Guarded SM8550 (Linux 5.15) sec_battery RAM dc_step_chg table unlock.
- * Matches fk-samsung dc_step_unlock.S verified against S23U One UI 6.1..9 sec-battery.ko:
+ * Matches fk-samsung dc_step_unlock.S layout (S23U One UI 6.1 sec-battery.ko):
+ *   NOTE: on One UI 9 battery->dc_step_chg_step moved to +0x147c (+0x1474 reads -1 at idle),
+ *   so the step-count guard below rejects the patch and the _sec_vote() path is used instead.
+ *   Re-verify every battery+0x146c..0x1488 field on One UI 9 before extending this.
  *   - Flattens dc_step_chg_val_iout to row[0], dc_step_chg_val_vfloat & cond_vol to row[N-1],
  *     and dc_step_chg_cond_soc to [80, 82, 84, 86, 88, 90] so sec_battery stays in Step-0
  *     with zero 45%/59%/80% step-transition current drops.
@@ -2418,9 +2481,14 @@ static int yucca_fc_vote_pre_handler(struct kprobe *p, struct pt_regs *regs)
 
 			if (peak != atomic_read(&yucca_fc_dc_peak_ma))
 				atomic_set(&yucca_fc_dc_peak_ma, peak);
-			if (!tripped)
+			if (!tripped) {
+				int pre_cushion = lifted;
+
 				lifted = yucca_fc_apply_ic_governor_tier_ma(
 					lifted, val, gov_tier, ram_locked);
+				atomic_set(&yucca_fc_ic_gov_cap_ma,
+					   (gov_tier && lifted < pre_cushion) ? lifted : 0);
+			}
 			if (lifted != val) {
 				regs->regs[3] = (u64)(s64)lifted;
 				if (lifted > val)
@@ -2643,7 +2711,11 @@ static int yucca_fc_stat_show(struct seq_file *m, void *v)
 		   "dc_fv_lifted=%d\n"
 		   "charging=%d\n"
 		   "dc_ram_patched=%d\n"
-		   "ic_gov_tier=%d\n",
+		   "ic_gov_tier=%d\n"
+		   "ic_gov_cap_ma=%d\n"
+		   "ic_gov_rel_blocked=%d\n"
+		   "ibat_ma=%d\n"
+		   "vbat_mv=%d\n",
 		   YUCCA_FC_VERSION,
 		   atomic_read(&yucca_fc_enabled),
 		   atomic_read(&yucca_fc_mode),
@@ -2670,7 +2742,11 @@ static int yucca_fc_stat_show(struct seq_file *m, void *v)
 		   atomic_read(&yucca_fc_dc_fv_lifted),
 		   atomic_read(&yucca_fc_charging),
 		   atomic_read(&yucca_fc_dc_ram_patched),
-		   atomic_read(&yucca_fc_ic_gov_tier));
+		   atomic_read(&yucca_fc_ic_gov_tier),
+		   atomic_read(&yucca_fc_ic_gov_cap_ma),
+		   atomic_read(&yucca_fc_ic_gov_rel_blocked),
+		   atomic_read(&yucca_fc_ibat_ma),
+		   atomic_read(&yucca_fc_vbat_mv));
 	return 0;
 }
 
@@ -2821,7 +2897,7 @@ static ssize_t yucca_fc_proc_write(struct file *file, const char __user *ubuf,
 	yucca_fc_attach_locked();
 	mutex_unlock(&yucca_fc_lock);
 #endif
-	pr_info("yucca_fast_charge: enabled=1 v3.3 (abi=%d mode=%d hard_limit=%d siop_lock=%d dc_step=%d wpc_step=%d charging=%d ram=%d)\n",
+	pr_info("yucca_fast_charge: enabled=1 v3.3.1 (abi=%d mode=%d hard_limit=%d siop_lock=%d dc_step=%d wpc_step=%d charging=%d ram=%d)\n",
 		YUCCA_FC_VERSION, cfg.mode, cfg.hard_limit, cfg.siop_lock, cfg.dc_step, cfg.wpc_step,
 		atomic_read(&yucca_fc_charging), atomic_read(&yucca_fc_dc_ram_patched));
 
@@ -2864,7 +2940,7 @@ static int __init yucca_fast_charge_init(void)
 #ifdef CONFIG_KRETPROBES
 	register_module_notifier(&yucca_fc_nb);
 #endif
-	pr_info("yucca_fast_charge: initialized v3.3 (abi=%d default=0, unloaded; dc-ram+IC-57C-cushion+dchg-src3+psy-gate+DCFV+VOTER_CABLE+SIOP+WPC+DT)\n",
+	pr_info("yucca_fast_charge: initialized v3.3.1 (abi=%d default=0, unloaded; dc-ram+IC-57C-cushion-gated+dchg-src3+psy-gate+DCFV+VOTER_CABLE+SIOP+WPC+DT)\n",
 		YUCCA_FC_VERSION);
 	return 0;
 }
